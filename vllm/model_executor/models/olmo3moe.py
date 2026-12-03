@@ -453,13 +453,16 @@ class Olmo3MoeMLP(nn.Module):
 
 
 class Olmo3MoeRouter(nn.Module):
-    """Router wrapper matching checkpoint key `mlp.router.gate.weight`."""
+    """Router wrapper matching checkpoint key `mlp.router.gate.weight`.
+
+    The gate always stays unquantized: routing is sensitive to logit error and
+    the FP32 router logits feed top-k selection directly.
+    """
 
     def __init__(
         self,
         hidden_size: int,
         n_routed_experts: int,
-        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -468,7 +471,7 @@ class Olmo3MoeRouter(nn.Module):
             n_routed_experts,
             bias=False,
             out_dtype=torch.float32,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.gate",
         )
 
@@ -579,7 +582,6 @@ class Olmo3MoeSparseMLP(nn.Module):
         self.router = Olmo3MoeRouter(
             config.hidden_size,
             self.n_routed_experts,
-            quant_config=quant_config,
             prefix=f"{prefix}.router",
         )
 
@@ -789,6 +791,9 @@ class Olmo3MoeModel(nn.Module):
         (".self_attn.k_proj.", ".self_attn.fused_qkvb_proj.", 1),
         (".self_attn.v_proj.", ".self_attn.fused_qkvb_proj.", 2),
         (".self_attn.beta_proj.", ".self_attn.fused_qkvb_proj.", 3),
+        (".self_attn.q_proj.", ".self_attn.fused_qkv_proj.", 0),
+        (".self_attn.k_proj.", ".self_attn.fused_qkv_proj.", 1),
+        (".self_attn.v_proj.", ".self_attn.fused_qkv_proj.", 2),
         (".self_attn.f_proj_1.", ".self_attn.fused_f1_g1_proj.", 0),
         (".self_attn.g_proj_1.", ".self_attn.fused_f1_g1_proj.", 1),
         (".self_attn.q_conv1d.", ".self_attn.conv1d.", 0),
@@ -961,6 +966,7 @@ class Olmo3MoeForCausalLM(
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "fused_qkvb_proj": ["q_proj", "k_proj", "v_proj", "beta_proj"],
+        "fused_qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "fused_f1_g1_proj": ["f_proj_1", "g_proj_1"],
         "conv1d": ["q_conv1d", "k_conv1d", "v_conv1d"],
         "gate_up_proj": ["gate_proj", "up_proj"],

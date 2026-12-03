@@ -807,12 +807,18 @@ def test_kda_triton_prefill_and_decode_parity_rectangular(beta_scale: float):
     )
 
 
+_DEFAULT_PROMPT = [5, 17, 42, 99, 12, 88, 3, 200, 64, 11]
+
+
 def _run_synthetic_e2e_parity(
     cfg: Olmo3MoeConfig,
     ckpt_dir: Path,
     *,
     enforce_eager: bool,
     enable_prefix_caching: bool,
+    prompts: list[list[int]] | None = None,
+    quantization: str | None = None,
+    max_num_batched_tokens: int | None = None,
 ) -> None:
     from safetensors.torch import save_file
 
@@ -822,34 +828,39 @@ def _run_synthetic_e2e_parity(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     cfg.save_pretrained(ckpt_dir)
 
-    prompt_ids = [5, 17, 42, 99, 12, 88, 3, 200, 64, 11]
+    prompts = prompts if prompts is not None else [_DEFAULT_PROMPT]
     device = torch.device("cuda")
 
     # Select the first deterministic seed where every greedy rollout step has a
     # wide top-1 vs top-2 logit margin so BF16 fusion rounding cannot flip ties.
     weights: dict[str, torch.Tensor] | None = None
-    ref_ids: list[int] = []
-    ref_step_logits: list[torch.Tensor] = []
+    ref_ids: list[list[int]] = []
+    ref_step_logits: list[list[torch.Tensor]] = []
     for seed in range(7, 71):
         cand_weights = _build_synthetic_olmo3moe_weights(
             cfg, dtype=torch.bfloat16, seed=seed
         )
         gpu_weights = {k: v.to(device) for k, v in cand_weights.items()}
-        cand_ids = list(prompt_ids)
-        cand_logits: list[torch.Tensor] = []
+        cand_ids: list[list[int]] = []
+        cand_logits: list[list[torch.Tensor]] = []
         min_margin = float("inf")
         with torch.no_grad():
-            for _ in range(4):
-                logits = _ref_olmo3moe_forward(
-                    cfg,
-                    gpu_weights,
-                    torch.tensor(cand_ids, device=device, dtype=torch.long),
-                )
-                next_logits = logits[-1].float()
-                top2 = torch.topk(next_logits, k=2).values
-                min_margin = min(min_margin, float((top2[0] - top2[1]).item()))
-                cand_logits.append(next_logits.cpu())
-                cand_ids.append(int(next_logits.argmax().item()))
+            for prompt in prompts:
+                ids = list(prompt)
+                step_logits: list[torch.Tensor] = []
+                for _ in range(4):
+                    logits = _ref_olmo3moe_forward(
+                        cfg,
+                        gpu_weights,
+                        torch.tensor(ids, device=device, dtype=torch.long),
+                    )
+                    next_logits = logits[-1].float()
+                    top2 = torch.topk(next_logits, k=2).values
+                    min_margin = min(min_margin, float((top2[0] - top2[1]).item()))
+                    step_logits.append(next_logits.cpu())
+                    ids.append(int(next_logits.argmax().item()))
+                cand_ids.append(ids)
+                cand_logits.append(step_logits)
         del gpu_weights
         if min_margin >= 0.4:
             weights = cand_weights
@@ -860,6 +871,11 @@ def _run_synthetic_e2e_parity(
     save_file(weights, str(ckpt_dir / "model.safetensors"))
     current_platform.empty_cache()
 
+    llm_kwargs: dict[str, object] = {}
+    if quantization is not None:
+        llm_kwargs["quantization"] = quantization
+    if max_num_batched_tokens is not None:
+        llm_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
     llm = LLM(
         model=str(ckpt_dir),
         dtype="bfloat16",
@@ -868,10 +884,11 @@ def _run_synthetic_e2e_parity(
         skip_tokenizer_init=True,
         max_model_len=256,
         gpu_memory_utilization=0.3,
+        **llm_kwargs,
     )
     try:
         outputs = llm.generate(
-            [{"prompt_token_ids": prompt_ids}],
+            [{"prompt_token_ids": prompt} for prompt in prompts],
             SamplingParams(
                 temperature=0.0, max_tokens=4, logprobs=10, detokenize=False
             ),
@@ -880,52 +897,47 @@ def _run_synthetic_e2e_parity(
         del llm
         cleanup_dist_env_and_memory()
 
-    gen_ids = list(outputs[0].outputs[0].token_ids)
-    assert gen_ids == ref_ids[len(prompt_ids) :], (
-        f"Greedy rollout mismatch: vLLM={gen_ids}, ref={ref_ids[len(prompt_ids) :]}"
-    )
+    for prompt, output, ref, ref_logits in zip(
+        prompts, outputs, ref_ids, ref_step_logits
+    ):
+        gen_ids = list(output.outputs[0].token_ids)
+        ref_lprobs = F.log_softmax(ref_logits[0], dim=-1)
+        ref_top5 = torch.topk(ref_lprobs, k=5).indices.tolist()
+        if quantization is not None:
+            # Quantized weights perturb logits; check the run is sane and the
+            # first token stays within the BF16 reference's top-5.
+            assert len(gen_ids) == 4
+            assert gen_ids[0] in ref_top5, (
+                f"Quantized first token {gen_ids[0]} not in BF16 top-5 {ref_top5}"
+            )
+            continue
 
-    ref_lprobs = F.log_softmax(ref_step_logits[0], dim=-1)
-    logprobs = outputs[0].outputs[0].logprobs
-    assert isinstance(logprobs, list)
-    step0_lps = logprobs[0]
-    vllm_top_lp = step0_lps[gen_ids[0]].logprob
-    ref_top_lp = float(ref_lprobs[gen_ids[0]].item())
-    assert abs(vllm_top_lp - ref_top_lp) < 0.05, (
-        f"Top-1 logprob mismatch: vLLM={vllm_top_lp}, ref={ref_top_lp}"
-    )
-    ref_top5 = torch.topk(ref_lprobs, k=5).indices.tolist()
-    for tok_id in ref_top5:
-        assert tok_id in step0_lps, f"Reference top-5 token {tok_id} missing from vLLM"
-        delta = abs(step0_lps[tok_id].logprob - float(ref_lprobs[tok_id].item()))
-        assert delta < 0.15, (
-            f"Top-5 logprob mismatch for token {tok_id}: "
-            f"vLLM={step0_lps[tok_id].logprob}, ref={float(ref_lprobs[tok_id].item())}"
+        assert gen_ids == ref[len(prompt) :], (
+            f"Greedy rollout mismatch: vLLM={gen_ids}, ref={ref[len(prompt) :]}"
         )
+        logprobs = output.outputs[0].logprobs
+        assert isinstance(logprobs, list)
+        step0_lps = logprobs[0]
+        vllm_top_lp = step0_lps[gen_ids[0]].logprob
+        ref_top_lp = float(ref_lprobs[gen_ids[0]].item())
+        assert abs(vllm_top_lp - ref_top_lp) < 0.05, (
+            f"Top-1 logprob mismatch: vLLM={vllm_top_lp}, ref={ref_top_lp}"
+        )
+        for tok_id in ref_top5:
+            assert tok_id in step0_lps, (
+                f"Reference top-5 token {tok_id} missing from vLLM"
+            )
+            delta = abs(step0_lps[tok_id].logprob - float(ref_lprobs[tok_id].item()))
+            assert delta < 0.15, (
+                f"Top-5 logprob mismatch for token {tok_id}: "
+                f"vLLM={step0_lps[tok_id].logprob}, "
+                f"ref={float(ref_lprobs[tok_id].item())}"
+            )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize(
-    ("enforce_eager", "enable_prefix_caching", "use_breakable_cg"),
-    [
-        pytest.param(True, False, None, id="eager"),
-        pytest.param(False, False, "1", id="breakable_cg_no_apc"),
-        pytest.param(False, True, "1", id="breakable_cg_apc"),
-        pytest.param(False, True, "0", id="torch_compile_cg_apc"),
-    ],
-)
-def test_olmo3moe_kda_hybrid_end_to_end_parity(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    enforce_eager: bool,
-    enable_prefix_caching: bool,
-    use_breakable_cg: str | None,
-):
-    """Verify vLLM matches reference on OLMo 3.5 hybrid KDA + LatentMoE layout."""
-    if use_breakable_cg is not None:
-        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", use_breakable_cg)
-
-    cfg = Olmo3MoeConfig(
+def _tiny_kda_hybrid_config() -> Olmo3MoeConfig:
+    """Tiny OLMo 3.5-shaped config: 3 KDA layers + 1 NoPE GQA layer."""
+    return Olmo3MoeConfig(
         vocab_size=256,
         hidden_size=256,
         attention_hidden_size=256,
@@ -973,12 +985,124 @@ def test_olmo3moe_kda_hybrid_end_to_end_parity(
         rms_norm_eps=1e-6,
         max_position_embeddings=2048,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("enforce_eager", "enable_prefix_caching", "use_breakable_cg"),
+    [
+        pytest.param(True, False, None, id="eager"),
+        pytest.param(False, False, "1", id="breakable_cg_no_apc"),
+        pytest.param(False, True, "1", id="breakable_cg_apc"),
+        pytest.param(False, True, "0", id="torch_compile_cg_apc"),
+    ],
+)
+def test_olmo3moe_kda_hybrid_end_to_end_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enforce_eager: bool,
+    enable_prefix_caching: bool,
+    use_breakable_cg: str | None,
+):
+    """Verify vLLM matches reference on OLMo 3.5 hybrid KDA + LatentMoE layout."""
+    if use_breakable_cg is not None:
+        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", use_breakable_cg)
+
     _run_synthetic_e2e_parity(
-        cfg,
+        _tiny_kda_hybrid_config(),
         tmp_path / "olmo3moe_kda_tiny",
         enforce_eager=enforce_eager,
         enable_prefix_caching=enable_prefix_caching,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_olmo3moe_kda_multi_seq_chunked_prefill_parity(tmp_path: Path):
+    """Two prompts under a 32-token budget: varlen multi-sequence prefill
+    (host-built chunk indices) and mixed decode + chunked-prefill steps."""
+    long_prompt = [(i * 37 + 11) % 251 + 1 for i in range(70)]
+    _run_synthetic_e2e_parity(
+        _tiny_kda_hybrid_config(),
+        tmp_path / "olmo3moe_kda_multi",
+        enforce_eager=False,
+        enable_prefix_caching=False,
+        prompts=[_DEFAULT_PROMPT, long_prompt],
+        max_num_batched_tokens=32,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_olmo3moe_online_fp8_smoke(tmp_path: Path):
+    """Online FP8 takes the split Q/K/V + unquantized beta_proj KDA path."""
+    _run_synthetic_e2e_parity(
+        _tiny_kda_hybrid_config(),
+        tmp_path / "olmo3moe_kda_fp8",
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        quantization="fp8_per_tensor",
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_packed_prefill_conv_matches_per_stream():
+    """One causal_conv1d_fn launch over packed rectangular [Q | K | V] channels
+    is bit-identical to three per-stream launches, including conv state."""
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    key, value, width = 128, 256, 4
+    splits = [key, key, value]
+    dim = sum(splits)
+    seqlens = [5, 13, 67]
+    num_tokens = sum(seqlens)
+    # Row-strided input, like a slice of a merged projection output.
+    proj = torch.randn(num_tokens, dim + 8, device=device, dtype=torch.bfloat16)
+    x = proj[:, :dim]
+    weight = torch.randn(dim, width, device=device, dtype=torch.float32) * 0.3
+    query_start_loc = torch.tensor(
+        [0, 5, 18, num_tokens], device=device, dtype=torch.int32
+    )
+    # Cache line 0 is NULL_BLOCK_ID (skipped by the kernel), so use lines >= 1.
+    cache_indices = torch.tensor([2, 1, 3], device=device, dtype=torch.int32)
+    has_initial_state = torch.tensor([True, False, True], device=device)
+    state0 = torch.randn(4, width - 1, dim, device=device, dtype=torch.bfloat16)
+    # Kernels take (cache, dim, width - 1) views of the (cache, width - 1, dim)
+    # cache layout.
+    packed_state = state0.clone()
+    split_state = state0.clone()
+
+    packed = causal_conv1d_fn(
+        x.transpose(0, 1),
+        weight,
+        None,
+        conv_states=packed_state.transpose(-1, -2),
+        query_start_loc=query_start_loc,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+    ).transpose(0, 1)
+
+    outs = []
+    for x_part, w_part, s_part in zip(
+        x.split(splits, dim=-1),
+        weight.split(splits, dim=0),
+        split_state.transpose(-1, -2).split(splits, dim=-2),
+    ):
+        outs.append(
+            causal_conv1d_fn(
+                x_part.transpose(0, 1),
+                w_part,
+                None,
+                conv_states=s_part,
+                query_start_loc=query_start_loc,
+                cache_indices=cache_indices,
+                has_initial_state=has_initial_state,
+                activation="silu",
+            ).transpose(0, 1)
+        )
+    assert torch.equal(packed, torch.cat(outs, dim=-1))
+    assert torch.equal(packed_state, split_state)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

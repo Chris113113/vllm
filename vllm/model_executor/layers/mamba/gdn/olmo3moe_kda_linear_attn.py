@@ -131,14 +131,36 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
         self.norm_eps = float(config.linear_norm_eps)
         self.gate_lower_bound: float | None = None
 
-        # Shards: 0=q_proj, 1=k_proj, 2=v_proj, 3=beta_proj.
-        self.fused_qkvb_proj = MergedColumnParallelLinear(
-            self.hidden_size,
-            [self.key_size, self.key_size, self.value_size, self.num_heads],
-            bias=False,
-            quant_config=self.quant_config,
-            prefix=f"{prefix}.fused_qkvb_proj",
-        )
+        # Unquantized models fold the tiny beta projection into the Q/K/V GEMM
+        # (shards: 0=q_proj, 1=k_proj, 2=v_proj, 3=beta_proj). Quantized models
+        # keep beta_proj separate and unquantized: a partially quantized merged
+        # layer is rejected, and its 1-2 rows per rank break block alignment.
+        self.fuse_beta = self.quant_config is None
+        self.fused_qkvb_proj: MergedColumnParallelLinear | None = None
+        self.fused_qkv_proj: MergedColumnParallelLinear | None = None
+        self.beta_proj: ColumnParallelLinear | None = None
+        if self.fuse_beta:
+            self.fused_qkvb_proj = MergedColumnParallelLinear(
+                self.hidden_size,
+                [self.key_size, self.key_size, self.value_size, self.num_heads],
+                bias=False,
+                prefix=f"{prefix}.fused_qkvb_proj",
+            )
+        else:
+            self.fused_qkv_proj = MergedColumnParallelLinear(
+                self.hidden_size,
+                [self.key_size, self.key_size, self.value_size],
+                bias=False,
+                quant_config=self.quant_config,
+                prefix=f"{prefix}.fused_qkv_proj",
+            )
+            self.beta_proj = ColumnParallelLinear(
+                self.hidden_size,
+                self.num_heads,
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.beta_proj",
+            )
         # Replicated low-rank bottlenecks: 0=f_proj_1, 1=g_proj_1.
         self.fused_f1_g1_proj = MergedColumnParallelLinear(
             self.hidden_size,
@@ -198,6 +220,15 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
         self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
             state_len=self.conv_size - 1
         )
+        # The GDN metadata builder precomputes FLA chunk indices on the host
+        # (no GPU->CPU sync) only for the Triton prefill backend.
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+            _resolve_gdn_prefill_backend,
+        )
+
+        self._use_prebuilt_chunk_indices = (
+            _resolve_gdn_prefill_backend(vllm_config)[1] == "triton"
+        )
         self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
         if vllm_config.cache_config.enable_prefix_caching:
             self._triton_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
@@ -244,10 +275,15 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
         del positions
         num_tokens = hidden_states.size(0)
 
-        projected_qkvb, _ = self.fused_qkvb_proj(hidden_states)
-        mixed_qkv, beta = projected_qkvb.split(
-            [self.local_qkv_size, self.local_num_heads], dim=-1
-        )
+        if self.fused_qkvb_proj is not None:
+            projected_qkvb, _ = self.fused_qkvb_proj(hidden_states)
+            mixed_qkv, beta = projected_qkvb.split(
+                [self.local_qkv_size, self.local_num_heads], dim=-1
+            )
+        else:
+            assert self.fused_qkv_proj is not None and self.beta_proj is not None
+            mixed_qkv, _ = self.fused_qkv_proj(hidden_states)
+            beta, _ = self.beta_proj(hidden_states)
         f1_g1, _ = self.fused_f1_g1_proj(hidden_states)
         f_1, g_1 = f1_g1.split([self.gate_rank, self.gate_rank], dim=-1)
 
@@ -341,10 +377,6 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
-        q_conv_weight, k_conv_weight, v_conv_weight = conv_weights.split(
-            qkv_splits, dim=0
-        )
-        q_conv_state, k_conv_state, v_conv_state = conv_state.split(qkv_splits, dim=-2)
 
         # Split tokens into the multi-query spec-decode part and the remaining
         # (prefill / plain decode) part.
@@ -418,36 +450,41 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
             )
 
         # ---------- non-spec path (prefill or plain decode) ----------
+        # Without speculative tokens, the non-spec kernels cover every token
+        # and write straight into `core_attn_out` instead of a temporary.
+        direct_out = (
+            core_attn_out[:, :num_actual_tokens]
+            if spec_sequence_masks is None
+            else None
+        )
         core_attn_out_non_spec = None
         if mixed_qkv_ns is not None:
             assert g1_ns is not None and beta_ns is not None
             if m.num_prefills > 0:
-                q_ns, k_ns, v_ns = mixed_qkv_ns.split(qkv_splits, dim=-1)
-
-                def _prefill_conv(
-                    x: torch.Tensor,
-                    state: torch.Tensor,
-                    weight: torch.Tensor,
-                ) -> torch.Tensor:
-                    return causal_conv1d_fn(
-                        x.transpose(0, 1),
-                        weight,
-                        None,
-                        activation="silu",
-                        conv_states=state,
-                        has_initial_state=has_initial_state,
-                        cache_indices=non_spec_state_indices_tensor,
-                        query_start_loc=non_spec_query_start_loc,
-                        metadata=m,
-                    ).transpose(0, 1)
-
-                q_ns = _prefill_conv(q_ns, q_conv_state, q_conv_weight)
-                k_ns = _prefill_conv(k_ns, k_conv_state, k_conv_weight)
-                v_ns = _prefill_conv(v_ns, v_conv_state, v_conv_weight)
+                # Q, K and V share one depthwise conv over the packed channels,
+                # so a single launch matches three per-stream launches exactly.
+                mixed_qkv_conv = causal_conv1d_fn(
+                    mixed_qkv_ns.transpose(0, 1),
+                    conv_weights,
+                    None,
+                    activation="silu",
+                    conv_states=conv_state,
+                    has_initial_state=has_initial_state,
+                    cache_indices=non_spec_state_indices_tensor,
+                    query_start_loc=non_spec_query_start_loc,
+                    metadata=m,
+                ).transpose(0, 1)
+                q_ns, k_ns, v_ns = mixed_qkv_conv.split(qkv_splits, dim=-1)
                 q_ns = rearrange(q_ns, "n (h d) -> 1 n h d", d=self.head_k_dim)
                 k_ns = rearrange(k_ns, "n (h d) -> 1 n h d", d=self.head_k_dim)
                 v_ns = rearrange(v_ns, "n (h d) -> 1 n h d", d=self.head_v_dim)
 
+                # Host-built chunk indices describe the prefill-only rows; they
+                # match `non_spec_query_start_loc` unless plain decodes are
+                # mixed into this chunked call.
+                use_prebuilt_chunks = self._use_prebuilt_chunk_indices and (
+                    spec_sequence_masks is not None or m.num_decodes == 0
+                )
                 assert non_spec_state_indices_tensor is not None
                 assert has_initial_state is not None
                 initial_state = gather_initial_states(
@@ -475,6 +512,9 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
                     output_final_state=True,
                     use_qk_l2norm_in_kernel=True,
                     cu_seqlens=non_spec_query_start_loc,
+                    chunk_indices=m.chunk_indices if use_prebuilt_chunks else None,
+                    chunk_offsets=m.chunk_offsets if use_prebuilt_chunks else None,
+                    out=direct_out,
                     checkpoint_state=checkpoint_state,
                     checkpoint_offsets=checkpoint_offsets,
                     beta_scale=self.beta_scale,
@@ -512,6 +552,10 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
                     validate_data=True,
                     out=packed_conv_out,
                 )
+                # The ROCm packed-decode kernel has no output argument.
+                decode_kwargs = (
+                    {} if current_platform.is_rocm() else {"out": direct_out}
+                )
                 core_attn_out_non_spec, _ = fused_recurrent_kda_packed_decode(
                     mixed_qkv=mixed_qkv_ns,
                     raw_g=g1_ns,
@@ -522,6 +566,7 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
                     initial_state=recurrent_state,
                     state_indices=decode_conv_indices,
                     beta_scale=self.beta_scale,
+                    **decode_kwargs,
                 )
 
         # ---------- merge spec and non-spec outputs ----------
@@ -535,9 +580,11 @@ class Olmo3MoeKdaAttention(GatedDeltaNetAttention):
             merged.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
             core_attn_out[0, :num_actual_tokens] = merged[0, :num_actual_tokens]
         elif core_attn_out_non_spec is not None:
-            core_attn_out[0, :num_actual_tokens] = core_attn_out_non_spec[
-                0, :num_actual_tokens
-            ]
+            # Skip the copy when the kernel already wrote into `core_attn_out`.
+            if core_attn_out_non_spec.data_ptr() != core_attn_out.data_ptr():
+                core_attn_out[0, :num_actual_tokens] = core_attn_out_non_spec[
+                    0, :num_actual_tokens
+                ]
         else:
             assert core_attn_out_spec is not None
 

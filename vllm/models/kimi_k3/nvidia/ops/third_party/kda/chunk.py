@@ -620,13 +620,13 @@ def chunk_kda_with_fused_gate_fwd(
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
     beta_scale: float = 1.0,
+    chunk_indices: torch.Tensor | None = None,
 ):
     chunk_size = FLA_CHUNK_SIZE
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, chunk_size)
-        if cu_seqlens is not None
-        else None
-    )
+    # Building chunk metadata from a device `cu_seqlens` costs a blocking
+    # device->host copy. Callers that already hold it should pass it in.
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     g, beta = fused_kda_gate_chunk_cumsum(
         raw_g,
         raw_beta=raw_beta,
@@ -709,6 +709,7 @@ def chunk_kda_with_fused_gate(
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
     beta_scale: float = 1.0,
+    chunk_indices: torch.Tensor | None = None,
     **kwargs,
 ):
     """Run chunk KDA from raw gate and beta projections."""
@@ -736,6 +737,7 @@ def chunk_kda_with_fused_gate(
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
         beta_scale=beta_scale,
+        chunk_indices=chunk_indices,
     )
     return o, final_state
 
