@@ -99,6 +99,7 @@ steps:
   - tests/models/test_muse_spark_rocm_drafter.py
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
+  - tests/models/test_olmo3moe.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -126,6 +127,7 @@ steps:
       tests/models/test_muse_spark_rocm_drafter.py
       tests/models/hy_v4/test_dfly_config.py
       tests/models/hy_v4/test_hy_v4_mrope.py
+      tests/models/test_olmo3moe.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"
@@ -682,6 +684,7 @@ steps:
   - tests/models/test_dspark_mla.py
   - tests/models/transformers/test_layer_registry.py
   - tests/models/test_cohere2_moe_parallel_block.py
+  - tests/models/test_olmo3moe.py
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
@@ -710,6 +713,7 @@ steps:
       tests/models/test_beam_weight_mapping.py
       tests/models/test_beam_numerics.py
       tests/models/test_cohere2_moe_parallel_block.py
+      tests/models/test_olmo3moe.py
 
 - label: ":nvidia: (4xB200) DeepSeek-V4.1 NVIDIA Kernels"
   key: dsv41-nvidia-kernels-4xb200

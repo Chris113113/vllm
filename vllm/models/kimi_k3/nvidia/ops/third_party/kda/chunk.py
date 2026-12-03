@@ -345,6 +345,7 @@ def kda_gate_chunk_cumsum_vector_kernel(
     lower_bound,
     beta,
     threshold,
+    beta_scale,
     T,
     stride_beta_batch,
     stride_beta_token,
@@ -390,7 +391,7 @@ def kda_gate_chunk_cumsum_vector_kernel(
             )
         b_beta = tl.load(p_beta, mask=m_beta, other=0.0).to(tl.float32)
         p_beta_out = beta_out + (bos + i_t * BT + o_beta_t) * H + i_h
-        tl.store(p_beta_out, tl.sigmoid(b_beta), mask=m_beta)
+        tl.store(p_beta_out, tl.sigmoid(b_beta) * beta_scale, mask=m_beta)
         return
 
     i_s -= 1
@@ -436,6 +437,7 @@ def fused_kda_gate_chunk_cumsum(
     chunk_indices: torch.Tensor | None = None,
     chunk_size: int = FLA_CHUNK_SIZE,
     output_dtype: torch.dtype | None = torch.float,
+    beta_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if cu_seqlens is not None:
         assert raw_g.shape[0] == 1, (
@@ -475,6 +477,7 @@ def fused_kda_gate_chunk_cumsum(
         lower_bound=lower_bound or 0.0,
         beta=beta,
         threshold=threshold,
+        beta_scale=beta_scale,
         T=T,
         stride_beta_batch=raw_beta.stride(0),
         stride_beta_token=raw_beta.stride(1),
@@ -616,6 +619,7 @@ def chunk_kda_with_fused_gate_fwd(
     out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    beta_scale: float = 1.0,
 ):
     chunk_size = FLA_CHUNK_SIZE
     chunk_indices = (
@@ -632,6 +636,7 @@ def chunk_kda_with_fused_gate_fwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
         lower_bound=lower_bound,
+        beta_scale=beta_scale,
     )
     return _chunk_kda_fwd_with_cumulative_g(
         q=q,
@@ -703,6 +708,7 @@ def chunk_kda_with_fused_gate(
     out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    beta_scale: float = 1.0,
     **kwargs,
 ):
     """Run chunk KDA from raw gate and beta projections."""
@@ -729,6 +735,7 @@ def chunk_kda_with_fused_gate(
         out=out,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        beta_scale=beta_scale,
     )
     return o, final_state
 

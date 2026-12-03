@@ -34,13 +34,19 @@ def kda_prefill_checkpoint_alignment(backend: str) -> int | None:
 
 
 def reserve_triton_kda_checkpoint_buffer(
-    vllm_config: VllmConfig, num_heads: int, head_dim: int, dtype: torch.dtype
+    vllm_config: VllmConfig,
+    num_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    head_k_dim: int | None = None,
 ) -> TritonKDACheckpointSpec:
     """Reserve the `[max_num_seqs, H, V, K]` workspace buffer the Triton chunk
     kernel stores checkpoint states into; profiling skips attention, so the
     layer reserves it before the KV cache is sized."""
+    if head_k_dim is None:
+        head_k_dim = head_dim
     max_seqs = vllm_config.scheduler_config.max_num_seqs
-    spec = ((max_seqs, num_heads, head_dim, head_dim), dtype)
+    spec = ((max_seqs, num_heads, head_dim, head_k_dim), dtype)
     if is_workspace_manager_initialized():
         current_workspace_manager().get_simultaneous(spec)
     return spec

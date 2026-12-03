@@ -29,6 +29,7 @@ def _kda_gate_beta_fwd_kernel(
     gate,
     beta_out,
     lower_bound,
+    beta_scale,
     softplus_beta: tl.constexpr,
     softplus_threshold: tl.constexpr,
     T,
@@ -81,7 +82,7 @@ def _kda_gate_beta_fwd_kernel(
         mask=m_t,
         other=0.0,
     ).to(tl.float32)
-    tl.store(beta_out + o_t * H + i_h, tl.sigmoid(b_beta), mask=m_t)
+    tl.store(beta_out + o_t * H + i_h, tl.sigmoid(b_beta) * beta_scale, mask=m_t)
 
 
 def _fused_kda_gate_beta(
@@ -90,6 +91,7 @@ def _fused_kda_gate_beta(
     A_log: torch.Tensor,
     dt_bias: torch.Tensor | None,
     lower_bound: float | None,
+    beta_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, D = raw_g.shape
     assert B == 1
@@ -108,6 +110,7 @@ def _fused_kda_gate_beta(
         gate=gate,
         beta_out=beta,
         lower_bound=lower_bound,
+        beta_scale=beta_scale,
         softplus_beta=1.0,
         softplus_threshold=20.0,
         T=T,
@@ -144,6 +147,7 @@ def fused_recurrent_kda_fwd_kernel(
     state_indices,
     num_accepted_tokens,
     lower_bound,
+    beta_scale,
     scale: tl.constexpr,
     N: tl.int64,
     T: tl.int64,
@@ -152,7 +156,8 @@ def fused_recurrent_kda_fwd_kernel(
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    stride_qkv_token: tl.constexpr,
+    stride_qk_token: tl.constexpr,
+    stride_v_token: tl.constexpr,
     stride_g_token: tl.constexpr,
     stride_beta_token: tl.constexpr,
     stride_out_token: tl.constexpr,
@@ -212,9 +217,9 @@ def fused_recurrent_kda_fwd_kernel(
     )
     b_state = tl.load(p_state, mask=m_state, other=0.0).to(tl.float32)
 
-    p_q = q + bos * stride_qkv_token + i_h * K + o_k
-    p_k = k + bos * stride_qkv_token + i_h * K + o_k
-    p_v = v + bos * stride_qkv_token + i_h * V + o_v
+    p_q = q + bos * stride_qk_token + i_h * K + o_k
+    p_k = k + bos * stride_qk_token + i_h * K + o_k
+    p_v = v + bos * stride_v_token + i_h * V + o_v
     p_g = g + bos * stride_g_token + i_h * K + o_k
     p_beta = beta + bos * stride_beta_token + i_h
     if USE_GATE_IN_KERNEL:
@@ -263,7 +268,7 @@ def fused_recurrent_kda_fwd_kernel(
         b_v -= tl.sum(b_state * b_k[None, :], axis=1)
         b_beta = tl.load(p_beta, eviction_policy="evict_last").to(tl.float32)
         if APPLY_BETA_SIGMOID:
-            b_beta = tl.sigmoid(b_beta)
+            b_beta = tl.sigmoid(b_beta) * beta_scale
         b_v *= b_beta
         b_state += b_v[:, None] * b_k[None, :]
         b_out = tl.sum(b_state * b_q[None, :], axis=1)
@@ -291,9 +296,9 @@ def fused_recurrent_kda_fwd_kernel(
                 mask=m_state,
             )
 
-        p_q += stride_qkv_token
-        p_k += stride_qkv_token
-        p_v += stride_qkv_token
+        p_q += stride_qk_token
+        p_k += stride_qk_token
+        p_v += stride_v_token
         p_g += stride_g_token
         p_beta += stride_beta_token
         p_out += stride_out_token
@@ -373,6 +378,7 @@ def fused_recurrent_kda_fwd(
     use_gate_in_kernel: bool = False,
     use_beta_sigmoid_in_kernel: bool = False,
     out: torch.Tensor | None = None,
+    beta_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch recurrent KDA with dense inner dimensions and row strides."""
     B, T, H, K = q.shape
@@ -394,7 +400,7 @@ def fused_recurrent_kda_fwd(
     assert v.stride()[2:] == out.stride()[2:] == (V, 1)
     assert g.stride()[2:] == (K, 1)
     assert beta.stride(2) == 1
-    assert q.stride(1) == k.stride(1) == v.stride(1)
+    assert q.stride(1) == k.stride(1)
     assert initial_state.stride()[1:] == (V * K, K, 1)
     N = cu_seqlens.numel() - 1
     if ssm_state_indices.ndim == 1:
@@ -430,6 +436,9 @@ def fused_recurrent_kda_fwd(
         static_sequence_length=static_sequence_length,
         has_multi_token_sequence=T > N,
     )
+    BK = next_power_of_2(K)
+    if BK > 128:
+        BV = min(BV, 8)
     grid = (cdiv(V, BV) * N * H,)
     fused_recurrent_kda_fwd_kernel[grid](
         q=q,
@@ -445,15 +454,17 @@ def fused_recurrent_kda_fwd(
         state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
         lower_bound=lower_bound,
+        beta_scale=beta_scale,
         scale=scale,
         N=N,
         T=T,
         H=H,
         K=K,
         V=V,
-        BK=next_power_of_2(K),
+        BK=BK,
         BV=BV,
-        stride_qkv_token=q.stride(1),
+        stride_qk_token=q.stride(1),
+        stride_v_token=v.stride(1),
         stride_g_token=g.stride(1),
         stride_beta_token=beta.stride(1),
         stride_out_token=out.stride(1),
@@ -487,6 +498,7 @@ def fused_recurrent_kda(
     uniform_sequence_length: int | None = None,
     out: torch.Tensor | None = None,
     fuse_gate: bool | None = None,
+    beta_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run recurrent KDA from raw gate and beta inputs.
 
@@ -507,6 +519,7 @@ def fused_recurrent_kda(
             A_log,
             dt_bias,
             lower_bound,
+            beta_scale=beta_scale,
         )
     return fused_recurrent_kda_fwd(
         q=q,
@@ -528,6 +541,7 @@ def fused_recurrent_kda(
         use_gate_in_kernel=fuse_gate,
         use_beta_sigmoid_in_kernel=fuse_gate,
         out=out,
+        beta_scale=beta_scale,
     )
 
 
@@ -542,6 +556,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     state,
     state_indices,
     lower_bound,
+    beta_scale,
     scale: tl.constexpr,
     stride_mixed_token: tl.constexpr,
     stride_g_token: tl.constexpr,
@@ -611,8 +626,9 @@ def fused_recurrent_kda_packed_decode_kernel(
 
     b_state *= exp(b_gate[None, :])
     b_v -= tl.sum(b_state * b_k[None, :], axis=1)
-    b_beta = tl.sigmoid(
-        tl.load(raw_beta + i_n * stride_beta_token + i_h).to(tl.float32)
+    b_beta = (
+        tl.sigmoid(tl.load(raw_beta + i_n * stride_beta_token + i_h).to(tl.float32))
+        * beta_scale
     )
     b_v *= b_beta
     b_state += b_v[:, None] * b_k[None, :]
@@ -632,6 +648,7 @@ def fused_recurrent_kda_packed_decode(
     initial_state: torch.Tensor,
     state_indices: torch.Tensor,
     scale: float | None = None,
+    beta_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run one-token KDA decode directly from packed post-conv QKV."""
     if mixed_qkv.ndim != 2 or mixed_qkv.stride(-1) != 1:
@@ -692,6 +709,7 @@ def fused_recurrent_kda_packed_decode(
         state=initial_state,
         state_indices=state_indices,
         lower_bound=lower_bound or 0.0,
+        beta_scale=beta_scale,
         scale=scale,
         stride_mixed_token=mixed_qkv.stride(0),
         stride_g_token=raw_g.stride(1),

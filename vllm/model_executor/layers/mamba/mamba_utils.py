@@ -328,7 +328,11 @@ class MambaStateShapeCalculator:
         conv_state_shape = cls._orient_conv_shape(
             divide(conv_dim, tp_world_size), conv_kernel_size - 1 + num_spec
         )
-        recurrent_state_shape = (divide(num_heads, tp_world_size), head_dim, head_dim)
+        recurrent_state_shape = (
+            divide(num_heads, tp_world_size),
+            head_dim,
+            head_k_dim,
+        )
         return (conv_state_shape, recurrent_state_shape)
 
 
